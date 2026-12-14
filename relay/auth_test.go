@@ -4,8 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/ed25519"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -224,8 +228,10 @@ func TestPlayIntegrity_Verdicts(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
+	cert := bytes.Repeat([]byte{0xfb, 0xff, 0xbf}, 11)[:32] // base64 differs per alphabet: "+/" vs "-_"
 	v := &playIntegrity{
 		pkg:      "org.duckdns.splitvpn",
+		cert:     cert,
 		tokenURL: srv.URL + "/token",
 		apiBase:  srv.URL + "/v1/",
 		saEmail:  "sa@test",
@@ -233,16 +239,31 @@ func TestPlayIntegrity_Verdicts(t *testing.T) {
 		now:      func() time.Time { return time.UnixMilli(1_700_000_000_000) },
 	}
 	good := `{"tokenPayloadExternal":{"requestDetails":{"requestPackageName":"org.duckdns.splitvpn","nonce":"` + nonceB64 + `","timestampMillis":"1699999990000"},"appIntegrity":{"appRecognitionVerdict":"PLAY_RECOGNIZED"},"deviceIntegrity":{"deviceRecognitionVerdict":["MEETS_DEVICE_INTEGRITY"]}}}`
+	withCert := func(body, verdict, digest string) string {
+		return replace(body, `"PLAY_RECOGNIZED"}`, `"`+verdict+`","packageName":"org.duckdns.splitvpn","certificateSha256Digest":["junk!","`+digest+`"]}`)
+	}
+	noField := replace(good, "PLAY_RECOGNIZED", "UNRECOGNIZED_VERSION")
+	ours := base64.StdEncoding.EncodeToString(cert)
+	other := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{9}, 32))
 	cases := map[string]struct {
 		body string
 		ok   bool
 	}{
-		"good":          {good, true},
-		"unrecognized":  {replace(good, "PLAY_RECOGNIZED", "UNRECOGNIZED_VERSION"), false},
-		"no device":     {replace(good, `["MEETS_DEVICE_INTEGRITY"]`, `[]`), false},
-		"wrong package": {replace(good, "org.duckdns.splitvpn\",\"nonce", "evil.app\",\"nonce"), false},
-		"wrong nonce":   {replace(good, nonceB64, "AAAA"), false},
-		"stale":         {replace(good, "1699999990000", "1699990000000"), false},
+		"good":                            {good, true},
+		"good with cert":                  {withCert(good, "PLAY_RECOGNIZED", other), true},
+		"unrecognized no digest field":    {noField, false},
+		"unrecognized no digest our pkg":  {replace(noField, `"UNRECOGNIZED_VERSION"}`, `"UNRECOGNIZED_VERSION","packageName":"org.duckdns.splitvpn"}`), false},
+		"unrecognized our cert other pkg": {replace(withCert(good, "UNRECOGNIZED_VERSION", ours), `"packageName":"org.duckdns.splitvpn"`, `"packageName":"evil.app"`), false},
+		"unrecognized our cert no pkg":    {replace(withCert(good, "UNRECOGNIZED_VERSION", ours), `"packageName":"org.duckdns.splitvpn",`, ``), false},
+		"unrecognized our cert":           {withCert(good, "UNRECOGNIZED_VERSION", ours), true},
+		"unrecognized our cert url":       {withCert(good, "UNRECOGNIZED_VERSION", base64.RawURLEncoding.EncodeToString(cert)), true},
+		"unrecognized other cert":         {withCert(good, "UNRECOGNIZED_VERSION", other), false},
+		"unrecognized cert no device":     {withCert(replace(good, `["MEETS_DEVICE_INTEGRITY"]`, `["MEETS_BASIC_INTEGRITY"]`), "UNRECOGNIZED_VERSION", ours), false},
+		"unevaluated our cert":            {withCert(good, "UNEVALUATED", ours), false},
+		"no device":                       {replace(good, `["MEETS_DEVICE_INTEGRITY"]`, `[]`), false},
+		"wrong package":                   {replace(good, "org.duckdns.splitvpn\",\"nonce", "evil.app\",\"nonce"), false},
+		"wrong nonce":                     {replace(good, nonceB64, "AAAA"), false},
+		"stale":                           {replace(good, "1699999990000", "1699990000000"), false},
 	}
 	for name, c := range cases {
 		verdict = c.body
@@ -250,6 +271,12 @@ func TestPlayIntegrity_Verdicts(t *testing.T) {
 		if (err == nil) != c.ok {
 			t.Errorf("%s: err=%v want ok=%v", name, err, c.ok)
 		}
+	}
+
+	v.cert = nil
+	verdict = withCert(good, "UNRECOGNIZED_VERSION", ours)
+	if err := v.Verify([]byte("tok"), nonce); err == nil {
+		t.Error("cert check off: UNRECOGNIZED_VERSION passed")
 	}
 }
 
@@ -275,8 +302,21 @@ func TestPlayIntegrity_BadServiceAccount(t *testing.T) {
 		"no key":   `{"client_email":"a@b"}`,
 		"bad pem":  `{"client_email":"a@b","private_key":"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"}`,
 	} {
-		if _, err := newPlayIntegrity("pkg", sa); err == nil {
+		if _, err := newPlayIntegrity("pkg", "", sa); err == nil {
 			t.Errorf("%s: no error", name)
+		}
+	}
+	if _, err := newPlayIntegrity("pkg", "4cf035", `{}`); err == nil {
+		t.Error("short cert: no error")
+	}
+	der, _ := x509.MarshalPKCS8PrivateKey(testRSAKey(t))
+	sa, _ := json.Marshal(map[string]string{"client_email": "a@b",
+		"private_key": string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))})
+	keytool := "4C:F0:35:D2:F0:9D:AB:9F:17:81:D6:E5:AF:59:3B:7D:5E:F5:9D:EA:15:B4:5A:DF:E4:A5:96:02:7F:D2:F8:C4"
+	for _, in := range []string{keytool, strings.ReplaceAll(keytool, ":", " "), "4cf035d2f09dab9f1781d6e5af593b7d5ef59dea15b45adfe4a596027fd2f8c4"} {
+		p, err := newPlayIntegrity("pkg", in, string(sa))
+		if err != nil || hex.EncodeToString(p.cert) != "4cf035d2f09dab9f1781d6e5af593b7d5ef59dea15b45adfe4a596027fd2f8c4" {
+			t.Errorf("cert %q: err=%v", in, err)
 		}
 	}
 }
