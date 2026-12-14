@@ -98,6 +98,10 @@ func TestRelay_PerDeviceLimit(t *testing.T) {
 	if got := dialAndSend(t, relay, preamble(a, typeTCP, ip, port), []byte("x")); len(got) != 0 {
 		t.Fatalf("second session of the same device relayed: %q", got)
 	}
+	// Not the 404 of a bad credential: the client would drop a good one.
+	if raw := rawReply(t, relay, upgradeReq(a)); !strings.HasPrefix(raw, "HTTP/1.1 503 Service Temporarily Unavailable\r\nServer: nginx\r\n") {
+		t.Fatalf("over the limit: %q", raw)
+	}
 	holdConn(t, relay, preamble(b, typeTCP, ip, port))
 }
 

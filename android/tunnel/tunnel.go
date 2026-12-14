@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -320,6 +321,10 @@ func Start(tunFd int, vpnAddr string, sni string, path string, id string, cred [
 	linkEP = ep
 	proberStop = make(chan struct{})
 	go health.prober(proberStop, wake, func() error { return probeRelay(cred) })
+	// Only now: a 404 to Start's own probe is its error, not a report.
+	if host != nil {
+		credReport.Store(&credReporter{host: host, cred: cred})
+	}
 	mu.Unlock()
 	picker.started(desyncFile)
 	wifiASN.started()
@@ -355,12 +360,35 @@ func relayHandshake(ctx context.Context, gen uint64, ep *relayTarget, cred []byt
 		c.Close()
 		// TLS passing and the upgrade dying is an outage too (DPI after the
 		// hello, relay down behind nginx). A refused credential is not.
-		if !errors.Is(err, ErrCredRejected) {
+		if errors.Is(err, ErrCredRejected) {
+			credRejected(cred)
+		} else {
 			health.failed(gen, "upgrade", fmt.Sprintf("relay: upgrade failed: %v", err), err)
 		}
 	}
 	dialEvent(gen, ep, stage, err, t0, net0)
 	return nil, nil, err
+}
+
+// credReporter is the running tunnel's Host.CredRejected, told once.
+type credReporter struct {
+	host Host
+	cred []byte
+	told atomic.Bool
+}
+
+var credReport atomic.Pointer[credReporter]
+
+// credRejected tells the host the relay refused cred. A handshake of a
+// stopped tunnel with another credential must not use up the running
+// one's report: the host would never hear of its own.
+func credRejected(cred []byte) {
+	r := credReport.Load()
+	if r == nil || !bytes.Equal(r.cred, cred) || !r.told.CompareAndSwap(false, true) {
+		return
+	}
+	log.Printf("relay: credential rejected, telling the host")
+	go r.host.CredRejected(r.cred)
 }
 
 // dialBP: the share of handshakes the host hears of, in basis points.
@@ -563,6 +591,7 @@ func NetworkLost() {
 }
 
 func Stop() {
+	credReport.Store(nil)
 	health.stopped()
 	flushDirectFails()
 	picker.stopped()

@@ -299,6 +299,7 @@ class TunnelVpnService : VpnService() {
         const val ERR_UPDATE_REQUIRED = "Эта версия больше не поддерживается — обновите приложение"
         const val ERR_QUOTA = "Дневной лимит трафика исчерпан"
         const val ERR_ESTABLISH = "Не удалось включить VPN"
+        const val ERR_CRED_LOOP = "Сервер отклоняет подключение. Повторите позже"
         const val ERR_VPN_TAKEN = "Разрешение VPN занято другим приложением — откройте Split VPN и включите снова"
 
         // Failures of normal life: no network, VDS down, access denied, no VPN
@@ -313,6 +314,7 @@ class TunnelVpnService : VpnService() {
             ERR_OFFLINE -> "offline"
             ERR_UPDATE_REQUIRED -> "update_required"
             ERR_QUOTA -> "quota"
+            ERR_CRED_LOOP -> "cred_loop"
             ERR_ESTABLISH, ERR_VPN_TAKEN -> "establish"
             else -> "other"
         }
@@ -347,6 +349,11 @@ class TunnelVpnService : VpnService() {
         // late GMS after boot, so wanted stays and the retry is just rarer.
         const val KEY_NEED_CODE = "need_code"
         const val NEED_CODE_BACKOFF_MS = 3600_000L
+        // When a running tunnel last restarted for the relay's 404. Another
+        // 404 sooner than CRED_RESTART_GAP_MS gives up with ERR_CRED_LOOP: a relay
+        // that lets the probe in and refuses the sessions would loop forever.
+        const val KEY_CRED_RESTART_AT = "cred_restart_at"
+        const val CRED_RESTART_GAP_MS = 10 * 60_000L
         // A listed site resolved outside the routes: the TUN is rebuilt with
         // the cached subnets, at most this often (rebuilds cut sessions).
         const val REBUILD_MIN_GAP_MS = 10 * 60_000L
@@ -407,6 +414,7 @@ class TunnelVpnService : VpnService() {
         }
         private const val QUOTA_NOTIFICATION_ID = 2
         internal const val PERM_NOTIFICATION_ID = 3
+        internal const val CRED_NOTIFICATION_ID = 4
         // Both "the VPN went off in the background" notices. The id is the
         // old quota channel's, so a user's settings for it carry over.
         private const val OFF_CHANNEL_ID = "quota_channel"
@@ -630,7 +638,11 @@ class TunnelVpnService : VpnService() {
         testWhitelistHosts = intent?.getStringExtra(EXTRA_WHITELIST_HOSTS)?.let(RemoteConfig::parseWhitelistHosts)
         backend.trustCA(if (testStand) intent?.getStringExtra(EXTRA_CA).orEmpty() else "")
         if (ep != null) AppLog.i("test endpoint ${ep[1]} ${ep[2]}:${ep[3]}")
-        if (testStand && intent?.getBooleanExtra(EXTRA_FORGET_CRED, false) == true) Credentials.clear(this, test = true)
+        if (testStand && intent?.getBooleanExtra(EXTRA_FORGET_CRED, false) == true) {
+            Credentials.clear(this, test = true)
+            // The last test's restart must not count against this one's.
+            vpnPrefs.edit().remove(KEY_CRED_RESTART_AT).apply()
+        }
         if (intent?.hasExtra(EXTRA_QUOTA_MB) == true) Quota.setLimitMb(this, intent.getLongExtra(EXTRA_QUOTA_MB, Quota.DEFAULT_MB))
         if (intent?.getBooleanExtra(EXTRA_QUOTA_RESET, false) == true) Quota.save(this, 0, Quota.today())
         if (testRc) {
@@ -733,6 +745,8 @@ class TunnelVpnService : VpnService() {
         }
         override fun quotaExceeded() { mainHandler.post { onQuotaExceeded() } }
         override fun quotaProgress() { mainHandler.post { onQuotaProgress() } }
+        // Each Start gets its own Host for this: startHost.
+        override fun credRejected(cred: ByteArray) {}
         override fun directVerdict(state: String) {
             directVerdict = state
             // Go tells unknown with direct off as well. On every Start too,
@@ -1152,6 +1166,58 @@ class TunnelVpnService : VpnService() {
         stopTunnel(stopSelfWhenDone = true, error = ERR_QUOTA)
     }
 
+    // The Host of the latest Start. Go reports CredRejected once per Start,
+    // and a report of an older one (its goroutine late) must not count for
+    // this one: kept while connecting, it would set off the restart cap.
+    @Volatile private var goHost: tunnel.Host? = null
+
+    private fun startHost(): tunnel.Host = object : tunnel.Host by host {
+        override fun credRejected(cred: ByteArray) { mainHandler.post { onCredRejected(this) } }
+    }.also { goHost = it }
+
+    // Main thread only. The relay answered a session 404: the credential
+    // expired or was revoked (or an older relay's session limit, which said
+    // 404 too). A restart tells them apart: its probe registers again on a
+    // real refusal, and passes once Stop has closed the sessions.
+    private fun onCredRejected(from: tunnel.Host) {
+        if (from !== goHost) return
+        val state = synchronized(lock) { if (stopping) return; TunnelState.state }
+        // Go armed the report before the start got to CONNECTED.
+        if (state == VpnState.CONNECTING) {
+            pendingRejected = from
+            return
+        }
+        if (state != VpnState.CONNECTED) return
+        val now = System.currentTimeMillis()
+        // The probe let the credential in, so it is not a code's business.
+        if (now - vpnPrefs.getLong(KEY_CRED_RESTART_AT, 0) in 0 until CRED_RESTART_GAP_MS) {
+            AppLog.i("credential rejected by relay again within ${CRED_RESTART_GAP_MS / 60_000} min, giving up")
+            vpnPrefs.edit().putLong(KEY_FAILED_AT, now).apply()
+            daily("vpn_failed", "cred_loop", "run")
+            notifyOff(CRED_NOTIFICATION_ID, ERR_CRED_LOOP)
+            stopTunnel(stopSelfWhenDone = true, error = ERR_CRED_LOOP)
+            return
+        }
+        vpnPrefs.edit().putLong(KEY_CRED_RESTART_AT, now).apply()
+        AppLog.i("credential rejected by relay while running, restarting")
+        stopTunnel {
+            // A STOP or onRevoke while this one ran: theirs was skipped.
+            if (!vpnPrefs.getBoolean(KEY_WANTED, false)) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                cancelLateNotification()
+                stopSelf()
+                return@stopTunnel
+            }
+            // The start's code too, as the offline retry does: one already used is only refused.
+            startTunnel(vpnPrefs.getStringSet(KEY_SERVICES, null).orEmpty(), vpnPrefs.getBoolean(KEY_ADBLOCK, false), vpnPrefs.getBoolean(KEY_DIRECT, true), startInvite, "run")
+        }
+    }
+
+    // Main thread only. The last start's invite, for onCredRejected's.
+    private var startInvite: String? = null
+    // Main thread only. A report that came while connecting, for CONNECTED.
+    private var pendingRejected: tunnel.Host? = null
+
     private fun notifyQuota() = notifyOff(QUOTA_NOTIFICATION_ID, "$ERR_QUOTA. Включите VPN снова после 00:00")
 
     // The tunnel goes down in the background, often with the app closed:
@@ -1255,7 +1321,7 @@ class TunnelVpnService : VpnService() {
             // Before start: Go's first verdict may reach relayUp while start still runs.
             current = it
             currentNet = netName()
-            backend.start(fd, it, cred, domains, routes, RouteCache.file(this).path, File(filesDir, DESYNC_FILE).path, host, goLogger)
+            backend.start(fd, it, cred, domains, routes, RouteCache.file(this).path, File(filesDir, DESYNC_FILE).path, startHost(), goLogger)
             running = enabled to cred
             AppLog.i("Go tunnel started via ${it.host}")
         }
@@ -1272,9 +1338,12 @@ class TunnelVpnService : VpnService() {
             TunnelState.clearLog()
             TunnelState.set(VpnState.CONNECTING)
         }
+        startInvite = invite
+        pendingRejected = null
         // Before any refusal below: its reason is not the permission. The
         // quota notice stays past the quota check, a refusal there keeps it.
         getSystemService(NotificationManager::class.java).cancel(PERM_NOTIFICATION_ID)
+        getSystemService(NotificationManager::class.java).cancel(CRED_NOTIFICATION_ID)
         AppLog.i("startTunnel services=$serviceIds adblock=$adBlock direct=$direct")
         // Before any fail: the SDK stamps it on every event after it. Its
         // share among the active also tells when the ad list starts to
@@ -1390,6 +1459,7 @@ class TunnelVpnService : VpnService() {
                     mainHandler.post { updateWaiting() }
                     mainHandler.post { checkActive() }
                     mainHandler.post { fetchAgainIfConnected() }
+                    mainHandler.post { pendingRejected?.let { pendingRejected = null; onCredRejected(it) } }
                     // A list that landed while connecting could not switch.
                     mainHandler.post { onNewList(changed = missedChange.also { missedChange = false }) }
                     mainHandler.removeCallbacks(periodicRebuild)
@@ -1411,7 +1481,11 @@ class TunnelVpnService : VpnService() {
                 when {
                     e is NoServer && e.offline -> retryWhenOnline(serviceIds, invite, src)
                     e is NoServer -> fail(msg, reason = "no_server", src = src)
-                    e is NeedCode -> fail(msg, reason = "need_code", src = src)
+                    e is NeedCode -> {
+                        // The tunnel was running: the user may not have the app open.
+                        if (src == "run") notifyOff(CRED_NOTIFICATION_ID, ERR_NEED_CODE)
+                        fail(msg, reason = "need_code", src = src)
+                    }
                     e is NoTun -> fail(msg, reason = "establish", src = src, detail = e.detail)
                     else -> fail(msg, src = src)
                 }
@@ -2031,7 +2105,12 @@ class TunnelVpnService : VpnService() {
             } catch (e: Throwable) {
                 AppLog.e("rebuild failed", e, expected = if (e is NoTun) e.cause == null else expected(e))
                 fd?.close()
-                if (!synchronized(lock) { stopping }) fail(e.message ?: e.javaClass.simpleName, reason = "rebuild", src = "run", detail = (e as? NoTun)?.detail)
+                when {
+                    synchronized(lock) { stopping } -> {}
+                    // Go is stopped, the state still CONNECTED: the running tunnel's path.
+                    e.message?.contains("credential rejected") == true -> goHost?.let { h -> mainHandler.post { onCredRejected(h) } }
+                    else -> fail(e.message ?: e.javaClass.simpleName, reason = "rebuild", src = "run", detail = (e as? NoTun)?.detail)
+                }
             } finally {
                 synchronized(lock) { rebuilding = false }
                 // A list or a network that landed meanwhile could not switch.
@@ -2045,8 +2124,8 @@ class TunnelVpnService : VpnService() {
 
     private fun enabled(): List<Service> = running?.first ?: emptyList()
 
-    /** [error]: the state to end in instead of DISCONNECTED. */
-    private fun stopTunnel(stopSelfWhenDone: Boolean = false, error: String? = null) {
+    /** [error]: the state to end in instead of DISCONNECTED. [then]: on main once DISCONNECTED. */
+    private fun stopTunnel(stopSelfWhenDone: Boolean = false, error: String? = null, then: (() -> Unit)? = null) {
         synchronized(lock) {
             if (stopping) {
                 AppLog.i("stopTunnel: already stopping, skip")
@@ -2115,6 +2194,7 @@ class TunnelVpnService : VpnService() {
                     stopping = false
                     TunnelState.set(VpnState.DISCONNECTED)
                 }
+                then?.let { mainHandler.post(it) }
             }
         }, "TunnelStop").start()
     }

@@ -115,6 +115,7 @@ type fakeProtector struct {
 	steps atomic.Int32
 	told  []string
 	dials []string
+	creds chan []byte // CredRejected, if set
 }
 
 func (f *fakeProtector) Protect(fd int) bool {
@@ -136,6 +137,11 @@ func (f *fakeProtector) RelayDown(down bool) {
 }
 func (f *fakeProtector) QuotaExceeded() { f.quota.Add(1) }
 func (f *fakeProtector) QuotaProgress() { f.steps.Add(1) }
+func (f *fakeProtector) CredRejected(cred []byte) {
+	if f.creds != nil {
+		f.creds <- cred
+	}
+}
 func (f *fakeProtector) DirectVerdict(v string) {
 	f.mu.Lock()
 	f.told = append(f.told, v)

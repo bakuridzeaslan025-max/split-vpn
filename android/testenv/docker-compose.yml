@@ -10,6 +10,7 @@ services:
       - ISSUER_KEY=${ISSUER_KEY}
       - CRED_PUB=${CRED_PUB}
       - INVITES_FILE=/data/invites
+      - REVOKED_FILE=/data/revoked
     volumes:
       - ./data:/data
   nginx:

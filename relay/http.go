@@ -29,6 +29,10 @@ import (
 // visible to the client before it sends anything.
 const notFound = "<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n<center><h1>404 Not Found</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n"
 
+// busy is nginx's limit_conn answer: a device over its session limit is
+// not told its credential is bad, and nginx says the same to anyone.
+const busy = "<html>\r\n<head><title>503 Service Temporarily Unavailable</title></head>\r\n<body>\r\n<center><h1>503 Service Temporarily Unavailable</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n"
+
 // bufConn reads through the bufio.Reader that parsed the request; bytes the
 // client sent right after the headers are not lost.
 type bufConn struct {
@@ -95,7 +99,7 @@ func handleHTTP(client net.Conn, src string) {
 		src = "dev:" + dev
 		if !acquireKey(src, maxConnsPerDevice) {
 			log.Printf("[%s] per-device limit %d reached (rejected total %d)", src, maxConnsPerDevice, rejected.Add(1))
-			httpReply(client, "404 Not Found", "text/html", []byte(notFound))
+			httpReply(client, "503 Service Temporarily Unavailable", "text/html", []byte(busy))
 			return
 		}
 		defer releaseIP(src)
