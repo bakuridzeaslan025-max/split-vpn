@@ -66,7 +66,12 @@ internal class FakeBackend : Backend {
     /** Credentials the fake relay answers 404 to, once each. */
     val rejectCreds = mutableSetOf<List<Byte>>()
 
-    override fun stop() { events += "stop" }
+    @Volatile var blockStop = false
+    val stopGate = CountDownLatch(1)
+    override fun stop() {
+        if (blockStop) stopGate.await()
+        events += "stop"
+    }
     val endpointsSet = CopyOnWriteArrayList<TunnelVpnService.Endpoint>()
     val suspects = CopyOnWriteArrayList<Boolean>()
     override fun setEndpoint(ep: TunnelVpnService.Endpoint, suspect: Boolean) { endpointsSet += ep; suspects += suspect }
@@ -162,7 +167,7 @@ internal class FakeBackend : Backend {
         if (cred.size == 77) ((cred[9].toLong() and 0xff) shl 24) or ((cred[10].toLong() and 0xff) shl 16) or
             ((cred[11].toLong() and 0xff) shl 8) or (cred[12].toLong() and 0xff) else 0
 
-    fun release() { startGate.countDown(); probeGate.countDown(); configGate.countDown(); whitelistGate.countDown() }
+    fun release() { startGate.countDown(); stopGate.countDown(); probeGate.countDown(); configGate.countDown(); whitelistGate.countDown() }
 }
 
 /** A 77-byte credential expiring at [expires] (unix seconds). */

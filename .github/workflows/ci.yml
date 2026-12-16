@@ -71,7 +71,11 @@ jobs:
           distribution: temurin
           java-version: 17
       - uses: gradle/actions/wrapper-validation@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6.4.0
+      # PRs write the cache too: main runs rarely, and GitHub drops a cache
+      # unused for 7 days, so a read-only PR found none and hit Maven's 429.
       - uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6.4.0
+        with:
+          cache-read-only: false
       # Release too: R8 and keep rules break only there.
-      - run: ./gradlew testDebugUnitTest assembleDebug assembleRelease
+      - run: ./gradlew -I ../.github/gradle/maven-mirror.init.gradle.kts testDebugUnitTest assembleDebug assembleRelease
         working-directory: android

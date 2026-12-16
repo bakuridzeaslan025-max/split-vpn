@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -30,6 +31,7 @@ var errVerdict = errors.New("integrity verdict rejected")
 // stdlib only: RS256 JWT bearer → access token → decodeIntegrityToken.
 type playIntegrity struct {
 	pkg      string
+	cert     []byte // SHA-256 of our signing cert; nil = only PLAY_RECOGNIZED passes
 	tokenURL string
 	apiBase  string
 	saEmail  string
@@ -42,7 +44,11 @@ type playIntegrity struct {
 	expiry time.Time
 }
 
-func newPlayIntegrity(pkg, saJSON string) (*playIntegrity, error) {
+func newPlayIntegrity(pkg, certHex, saJSON string) (*playIntegrity, error) {
+	cert, err := hex.DecodeString(strings.NewReplacer(":", "", " ", "").Replace(certHex))
+	if err != nil || len(cert) != 0 && len(cert) != sha256.Size {
+		return nil, fmt.Errorf("APP_CERT_SHA256: want %d bytes of hex", sha256.Size)
+	}
 	var sa struct {
 		ClientEmail string `json:"client_email"`
 		PrivateKey  string `json:"private_key"`
@@ -67,7 +73,7 @@ func newPlayIntegrity(pkg, saJSON string) (*playIntegrity, error) {
 		sa.TokenURI = "https://oauth2.googleapis.com/token"
 	}
 	return &playIntegrity{
-		pkg: pkg, tokenURL: sa.TokenURI, apiBase: "https://playintegrity.googleapis.com/v1/",
+		pkg: pkg, cert: cert, tokenURL: sa.TokenURI, apiBase: "https://playintegrity.googleapis.com/v1/",
 		saEmail: sa.ClientEmail, saKey: rk, now: time.Now,
 	}, nil
 }
@@ -120,9 +126,12 @@ func (p *playIntegrity) accessToken() (string, error) {
 }
 
 // Verify requires: our package, our nonce, a fresh request, an app build Play
-// recognizes (same signing key as on Play, wherever it was installed from)
-// and a genuine device. Licensing (bought on Play) is deliberately not
-// required, so GitHub builds signed with the release key pass.
+// recognizes and a genuine device. Licensing (bought on Play) is deliberately
+// not required: GitHub builds signed with the release key used to pass too.
+// Our Play account was removed on 2026-12-09, and since 2026-12-12 Google
+// answers UNRECOGNIZED_VERSION for our builds. So that verdict also passes if
+// the token names our package and our signing cert. This is weaker than
+// PLAY_RECOGNIZED: any build signed with our key passes, old versions too.
 func (p *playIntegrity) Verify(token, nonce []byte) error {
 	at, err := p.accessToken()
 	if err != nil {
@@ -148,7 +157,9 @@ func (p *playIntegrity) Verify(token, nonce []byte) error {
 				Timestamp string `json:"timestampMillis"`
 			} `json:"requestDetails"`
 			App struct {
-				Verdict string `json:"appRecognitionVerdict"`
+				Verdict string   `json:"appRecognitionVerdict"`
+				Package string   `json:"packageName"`
+				Certs   []string `json:"certificateSha256Digest"`
 			} `json:"appIntegrity"`
 			Device struct {
 				Verdicts []string `json:"deviceRecognitionVerdict"`
@@ -164,6 +175,15 @@ func (p *playIntegrity) Verify(token, nonce []byte) error {
 	r := v.Payload.Request
 	ts, _ := strconv.ParseInt(r.Timestamp, 10, 64)
 	age := p.now().Sub(time.UnixMilli(ts))
+	certs := decodeDigests(v.Payload.App.Certs)
+	appOK := v.Payload.App.Verdict == "PLAY_RECOGNIZED"
+	// requestPackageName can be spoofed in the request; with no Play
+	// recognition, package + cert is the only app identity.
+	if v.Payload.App.Verdict == "UNRECOGNIZED_VERSION" && v.Payload.App.Package == p.pkg && len(p.cert) > 0 {
+		for _, c := range certs {
+			appOK = appOK || bytes.Equal(c, p.cert)
+		}
+	}
 	switch {
 	case r.Package != p.pkg:
 		return fmt.Errorf("%w: package %q", errVerdict, r.Package)
@@ -171,13 +191,26 @@ func (p *playIntegrity) Verify(token, nonce []byte) error {
 		return fmt.Errorf("%w: nonce mismatch", errVerdict)
 	case age < -time.Minute || age > 10*time.Minute:
 		return fmt.Errorf("%w: stale token (%s)", errVerdict, age)
-	case v.Payload.App.Verdict != "PLAY_RECOGNIZED" || !contains(v.Payload.Device.Verdicts, "MEETS_DEVICE_INTEGRITY"):
+	case !appOK || !contains(v.Payload.Device.Verdicts, "MEETS_DEVICE_INTEGRITY"):
 		// Both verdicts in one line: app UNEVALUATED usually means the device
 		// check failed, so the device list is the useful part.
-		return fmt.Errorf("%w: app %q device %v licensing %q", errVerdict,
-			v.Payload.App.Verdict, v.Payload.Device.Verdicts, v.Payload.Licensing.Verdict)
+		return fmt.Errorf("%w: app %q package %q cert %x device %v licensing %q", errVerdict,
+			v.Payload.App.Verdict, v.Payload.App.Package, certs, v.Payload.Device.Verdicts, v.Payload.Licensing.Verdict)
 	}
 	return nil
+}
+
+// decodeDigests: docs say URL-safe base64 of the raw SHA-256; std alphabet and
+// padding are accepted too, to be safe. Undecodable entries are dropped.
+func decodeDigests(ss []string) [][]byte {
+	var out [][]byte
+	for _, s := range ss {
+		s = strings.NewReplacer("-", "+", "_", "/").Replace(strings.TrimRight(s, "="))
+		if b, err := base64.RawStdEncoding.DecodeString(s); err == nil {
+			out = append(out, b)
+		}
+	}
+	return out
 }
 
 func contains(ss []string, s string) bool {
@@ -204,9 +237,10 @@ func integrityFromEnv() Verifier {
 	if strings.TrimSpace(sa) == "" {
 		return nil
 	}
-	v, err := newPlayIntegrity(envOr("APP_PACKAGE", "org.newvpn"), sa)
+	v, err := newPlayIntegrity(envOr("APP_PACKAGE", "org.newvpn"),
+		envOr("APP_CERT_SHA256", "4cf035d2f09dab9f1781d6e5af593b7d5ef59dea15b45adfe4a596027fd2f8c4"), sa)
 	if err != nil {
-		log.Printf("INTEGRITY_SA_JSON unusable, integrity registrations will be refused: %v", err)
+		log.Printf("integrity config unusable, integrity registrations will be refused: %v", err)
 		return nil
 	}
 	return v

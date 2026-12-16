@@ -114,4 +114,33 @@ class RebuildTest {
         Thread.sleep(200)
         assertEquals(listOf("start"), be.events.toList())
     }
+
+    // The rebuild's Start gets the relay's 404: the running tunnel's way,
+    // a restart that registers again, not an error.
+    @Test
+    fun rebuildRejectedRestartsAndRegistersAgain() {
+        val fresh = fakeCred(now + 7 * 86400)
+        be.token = "tok".toByteArray()
+        be.registerResult = fresh
+        var reject = false
+        svc.backend = object : Backend by be {
+            override fun start(fd: android.os.ParcelFileDescriptor, ep: TunnelVpnService.Endpoint, cred: ByteArray, domains: String, routes: String, cacheFile: String, desyncFile: String, host: tunnel.Host, logger: tunnel.Logger) {
+                if (reject && !cred.contentEquals(fresh)) {
+                    be.events += "rejected"
+                    throw Exception("credential rejected")
+                }
+                be.start(fd, ep, cred, domains, routes, cacheFile, desyncFile, host, logger)
+            }
+        }
+        start()
+        reject = true
+        RouteCache.file(app).writeText("x.com 192.0.2.0 $now\n")
+        be.startedHost!!.routesStale()
+        val deadline = System.currentTimeMillis() + 10_000
+        while (!be.startedWith.contentEquals(fresh) && System.currentTimeMillis() < deadline) { ShadowLooper.idleMainLooper(); Thread.sleep(20) }
+        awaitState(VpnState.CONNECTED)
+        assertTrue(be.startedWith.contentEquals(fresh))
+        assertEquals(listOf("start", "stop", "rejected", "stop", "rejected", "start"), be.events.filter { it == "start" || it == "stop" || it == "rejected" })
+        assertTrue(Credentials.load(app).contentEquals(fresh))
+    }
 }

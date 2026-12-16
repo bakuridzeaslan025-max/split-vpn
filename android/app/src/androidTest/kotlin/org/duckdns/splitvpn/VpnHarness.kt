@@ -133,11 +133,23 @@ class VpnHarness {
 
     /** Stops or starts the relay container on the host; nginx stays, so the
      *  TLS still answers. A raw socket: the app forbids cleartext HTTP. */
-    fun relay(up: Boolean) {
+    fun relay(up: Boolean) = control("/relay/${if (up) "up" else "down"}")
+
+    /** The stand's credential the :vpn process holds now, null if none. Read
+     *  from the prefs file: this process would cache its first read. */
+    fun standCred(): ByteArray? {
+        val xml = java.io.File(ctx.dataDir, "shared_prefs/${TunnelVpnService.PREFS}.xml").takeIf { it.exists() }?.readText() ?: return null
+        return Regex("""name="cred\.test">([^<]+)<""").find(xml)?.groupValues?.get(1)?.let { android.util.Base64.decode(it, android.util.Base64.NO_WRAP) }
+    }
+
+    /** The relay refuses [cred] from now on (its device id, bytes 1..8); it restarts for that. */
+    fun revoke(cred: ByteArray) = control("/relay/revoke/" + cred.copyOfRange(1, 9).joinToString("") { "%02x".format(it) })
+
+    private fun control(path: String) {
         val (host, port) = control!!.split(":")
         java.net.Socket(host, port.toInt()).use { s ->
             s.soTimeout = 30_000
-            s.getOutputStream().write("GET /relay/${if (up) "up" else "down"} HTTP/1.0\r\n\r\n".toByteArray())
+            s.getOutputStream().write("GET $path HTTP/1.0\r\n\r\n".toByteArray())
             val status = s.getInputStream().bufferedReader().readLine()
             assertTrue("control: $status", status?.contains(" 200 ") == true)
         }

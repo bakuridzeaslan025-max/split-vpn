@@ -44,6 +44,9 @@ type Host interface {
 	// QuotaProgress: the relay traffic crossed another step (64 MB) since
 	// SetQuota; Usage has the count. Off Go's locks, once per step.
 	QuotaProgress()
+	// CredRejected: the relay answered 404 to cred, Start's credential,
+	// during the session (expired or revoked). Once per Start, off Go's locks.
+	CredRejected(cred []byte)
 	// DirectVerdict: how direct YouTube does on the current network,
 	// "unknown", "testing", "works" or "fails"; on a change, and afresh
 	// after each Start. Off Go's locks, in order.

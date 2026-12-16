@@ -6,6 +6,7 @@ import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -45,8 +46,9 @@ class CredentialTest {
         ShadowLooper.idleMainLooper()
     }
 
-    private fun start(invite: String? = null) {
+    private fun start(invite: String? = null, analytics: Boolean = false) {
         val i = Intent(TunnelVpnService.ACTION_START).putStringArrayListExtra(TunnelVpnService.EXTRA_SERVICES, arrayListOf("telegram"))
+            .putExtra(TunnelVpnService.EXTRA_ANALYTICS, analytics)
         if (invite != null) i.putExtra(TunnelVpnService.EXTRA_INVITE, invite)
         svc.onStartCommand(i, 0, 1)
     }
@@ -305,5 +307,170 @@ class CredentialTest {
         assertEquals(TunnelVpnService.ERR_NO_SERVER, TunnelState.lastError)
         assertFalse(resumes(30_000L))
         assertTrue(resumes(2 * 60_000L))
+    }
+
+    private fun awaitUntil(what: String, cond: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + 10_000
+        while (!cond() && System.currentTimeMillis() < deadline) {
+            ShadowLooper.idleMainLooper()
+            Thread.sleep(20)
+        }
+        assertTrue(what, cond())
+    }
+
+    /** Go's CredRejected, from a thread of its own as Go calls it; the latest Start's by default. */
+    private fun relayRejects(cred: ByteArray, host: tunnel.Host = be.startedHost!!) {
+        Thread { host.credRejected(cred) }.apply { start(); join() }
+    }
+
+    private fun startsAndStops() = be.events.filter { it == "start" || it == "stop" }
+
+    private fun offNotice() = shadowOf(app.getSystemService(android.app.NotificationManager::class.java)).getNotification(TunnelVpnService.CRED_NOTIFICATION_ID)
+
+    // Expired or revoked while running: the restart's probe gets the 404 too
+    // and the tunnel registers again by itself.
+    @Test
+    fun rejectedWhileRunning_reRegistersAndReconnects() {
+        val old = fakeCred(now + 5 * 86400)
+        val fresh = fakeCred(now + 7 * 86400)
+        Credentials.save(app, old)
+        be.token = "tok".toByteArray()
+        be.registerResult = fresh
+        start()
+        awaitState(VpnState.CONNECTED)
+        assertTrue(be.registered.isEmpty())
+
+        be.rejectCreds += old.toList()
+        relayRejects(old)
+        awaitUntil("restarted with the fresh credential") { be.startedWith.contentEquals(fresh) && TunnelState.state == VpnState.CONNECTED }
+        assertEquals(tunnel.Tunnel.KindIntegrity.toInt(), be.registered.single().first)
+        assertArrayEquals(fresh, stored())
+        assertEquals(listOf("start", "stop", "start"), startsAndStops())
+    }
+
+    // An older relay says 404 for its session limit too: after the restart the
+    // probe passes, and the credential is still good.
+    @Test
+    fun rejectedWhileRunning_probePassesKeepsCredential() {
+        val cred = fakeCred(now + 5 * 86400)
+        Credentials.save(app, cred)
+        be.token = "tok".toByteArray()
+        be.registerResult = fakeCred(now + 7 * 86400)
+        start()
+        awaitState(VpnState.CONNECTED)
+
+        relayRejects(cred)
+        awaitUntil("restarted") { startsAndStops().size == 3 && TunnelState.state == VpnState.CONNECTED }
+        assertEquals(listOf("start", "stop", "start"), startsAndStops())
+        assertTrue(be.registered.isEmpty())
+        assertArrayEquals(cred, be.startedWith)
+        assertArrayEquals(cred, stored())
+    }
+
+    @Test
+    fun rejectedWhileRunning_registrationRefusedNeedsCode() {
+        online(true)
+        val old = fakeCred(now + 5 * 86400)
+        Credentials.save(app, old)
+        be.token = "tok".toByteArray()
+        be.registerError = Exception("registration rejected")
+        start(analytics = true)
+        awaitState(VpnState.CONNECTED)
+
+        be.rejectCreds += old.toList()
+        relayRejects(old)
+        awaitState(VpnState.ERROR)
+        assertEquals(TunnelVpnService.ERR_NEED_CODE, TunnelState.lastError)
+        assertNull("the rejected credential must be dropped", stored())
+        assertTrue(app.getSharedPreferences(TunnelVpnService.PREFS, Context.MODE_PRIVATE).getBoolean(TunnelVpnService.KEY_NEED_CODE, false))
+        ShadowLooper.idleMainLooper()
+        assertTrue(be.analytics.contains("vpn_failed" to mapOf<String, Any>("reason" to "need_code", "src" to "run")))
+        assertNotNull("no notice of the VPN going off", offNotice())
+    }
+
+    // A relay that lets the probe in and refuses every session: one restart,
+    // then the tunnel gives up instead of restarting forever. The credential
+    // passed the probe: no code is asked for.
+    @Test
+    fun rejectedAgainSoonAfterARestartGivesUp() {
+        online(true)
+        val cred = fakeCred(now + 5 * 86400)
+        Credentials.save(app, cred)
+        start(analytics = true)
+        awaitState(VpnState.CONNECTED)
+        relayRejects(cred)
+        awaitUntil("restarted") { startsAndStops().size == 3 && TunnelState.state == VpnState.CONNECTED }
+
+        relayRejects(cred)
+        awaitState(VpnState.ERROR)
+        assertEquals(TunnelVpnService.ERR_CRED_LOOP, TunnelState.lastError)
+        assertEquals(listOf("start", "stop", "start", "stop"), startsAndStops())
+        ShadowLooper.idleMainLooper()
+        assertTrue(be.analytics.contains("vpn_failed" to mapOf<String, Any>("reason" to "cred_loop", "src" to "run")))
+        assertFalse(app.getSharedPreferences(TunnelVpnService.PREFS, Context.MODE_PRIVATE).contains(TunnelVpnService.KEY_NEED_CODE))
+        assertArrayEquals(cred, stored())
+        assertEquals(TunnelVpnService.ERR_CRED_LOOP, offNotice()?.extras?.getString(android.app.Notification.EXTRA_TEXT))
+        assertTrue(shadowOf(svc).isStoppedBySelf)
+    }
+
+    // STOP lands while the restart's own stop runs: it is skipped there, so
+    // the restart must not leave the service in the foreground.
+    @Test
+    fun stopDuringTheRestartStopsTheService() {
+        val cred = fakeCred(now + 5 * 86400)
+        Credentials.save(app, cred)
+        start()
+        awaitState(VpnState.CONNECTED)
+
+        be.blockStop = true
+        relayRejects(cred)
+        awaitState(VpnState.DISCONNECTING)
+        svc.onStartCommand(Intent(TunnelVpnService.ACTION_STOP), 0, 2)
+        be.stopGate.countDown()
+        awaitState(VpnState.DISCONNECTED)
+        awaitServiceThreads()
+        ShadowLooper.idleMainLooper()
+        assertEquals(listOf("start", "stop"), startsAndStops())
+        assertTrue(shadowOf(svc).isForegroundStopped)
+        assertTrue(shadowOf(svc).isStoppedBySelf)
+    }
+
+    // Go armed the report before the start reached CONNECTED: kept until then.
+    @Test
+    fun rejectedWhileConnectingIsHandledOnceConnected() {
+        val cred = fakeCred(now + 5 * 86400)
+        Credentials.save(app, cred)
+        be.blockStart = true
+        start()
+        awaitUntil("Go started") { be.startedHost != null }
+        relayRejects(cred)
+        ShadowLooper.idleMainLooper()
+        assertEquals(VpnState.CONNECTING, TunnelState.state)
+        be.startGate.countDown()
+        awaitUntil("restarted") { startsAndStops().size == 3 && TunnelState.state == VpnState.CONNECTED }
+        assertEquals(listOf("start", "stop", "start"), startsAndStops())
+    }
+
+    // The first Start's report, late: it lands while the restart connects
+    // and must not count for the new tunnel (it would set off the cap).
+    @Test
+    fun staleReportDuringTheRestartIsIgnored() {
+        val cred = fakeCred(now + 5 * 86400)
+        Credentials.save(app, cred)
+        start()
+        awaitState(VpnState.CONNECTED)
+        val first = be.startedHost!!
+
+        be.blockStart = true
+        relayRejects(cred)
+        awaitUntil("the restart's Start runs") { be.startedHost !== first && TunnelState.state == VpnState.CONNECTING }
+        relayRejects(cred, host = first)
+        ShadowLooper.idleMainLooper()
+        be.startGate.countDown()
+        awaitState(VpnState.CONNECTED)
+        Thread.sleep(200)
+        ShadowLooper.idleMainLooper()
+        assertEquals(VpnState.CONNECTED, TunnelState.state)
+        assertEquals(listOf("start", "stop", "start"), startsAndStops())
     }
 }

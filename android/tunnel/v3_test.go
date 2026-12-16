@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -325,5 +327,132 @@ func TestRequestsForRCTool(t *testing.T) {
 	}
 	if g := maskRequest(<-got); g != registerForRCTool {
 		t.Errorf("register %q", g)
+	}
+}
+
+// startOnSocket runs the real Start on one end of a socketpair, the TUN's
+// stand-in, against the relay at relayEP; Stop on cleanup.
+func startOnSocket(t *testing.T, cred []byte, host Host) {
+	t.Helper()
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_SEQPACKET, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { syscall.Close(fds[1]) })
+	ep := relayEP.Load()
+	if err := Start(fds[0], ep.addr, ep.sni, ep.path, ep.id, cred, "", "", "", "", host, nil); err != nil {
+		syscall.Close(fds[0])
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { Stop(); protector = nil })
+}
+
+// The credential expires during the session: one report for any number of
+// refused dials, none for other failures, none for a stopped tunnel.
+func TestCredRejected_OncePerStart(t *testing.T) {
+	freshHealth(t)
+	var answer atomic.Value
+	answer.Store(answer101)
+	scriptedRelay(t, "", func(c net.Conn) {
+		io.WriteString(c, answer.Load().(string))
+		c.Close()
+	})
+	host := &fakeProtector{creds: make(chan []byte, 16)}
+	startOnSocket(t, testCred, host)
+	dial := func(cred []byte) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		c, err := dialRelay(ctx, cred, net.IPv4(1, 1, 1, 1), 443)
+		if err == nil {
+			c.Close()
+		}
+		return err
+	}
+	quiet := func(why string) {
+		t.Helper()
+		select {
+		case <-host.creds:
+			t.Fatal("CredRejected after " + why)
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+
+	// 503: the relay's per-device session limit, as nginx's limit_conn says it.
+	for _, status := range []string{"502 Bad Gateway", "503 Service Temporarily Unavailable"} {
+		answer.Store("HTTP/1.1 " + status + "\r\nContent-Length: 0\r\n\r\n")
+		if err := dial(testCred); err == nil || errors.Is(err, ErrCredRejected) {
+			t.Fatalf("%s: err=%v", status, err)
+		}
+		quiet("a " + status)
+	}
+
+	answer.Store("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+	// A stopped tunnel's handshake with its own credential.
+	if err := dial(bytes.Repeat([]byte{9}, credSize)); !errors.Is(err, ErrCredRejected) {
+		t.Fatalf("other cred: err=%v", err)
+	}
+	quiet("another credential's 404")
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := dial(testCred); !errors.Is(err, ErrCredRejected) {
+				t.Errorf("404: err=%v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	select {
+	case got := <-host.creds:
+		if !bytes.Equal(got, testCred) {
+			t.Fatalf("CredRejected(% x)", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no CredRejected")
+	}
+	quiet("the first report")
+
+	Stop()
+	if err := dial(testCred); !errors.Is(err, ErrCredRejected) {
+		t.Fatalf("after Stop: err=%v", err)
+	}
+	quiet("Stop")
+}
+
+// The relay's session limit at Start's probe: an outage the tunnel waits
+// out, not a refusal that would make the host drop the credential.
+func TestStart_BusyRelayIsNotARejection(t *testing.T) {
+	freshHealth(t)
+	scriptedRelay(t, "", reply("HTTP/1.1 503 Service Temporarily Unavailable\r\nServer: nginx\r\nContent-Length: 0\r\n\r\n"))
+	t.Cleanup(func() { protector = nil })
+	ep := relayEP.Load()
+	err := Start(9999, ep.addr, ep.sni, ep.path, "", testCred, "", "", "", "", &fakeProtector{}, nil)
+	if err == nil || errors.Is(err, ErrCredRejected) || !strings.Contains(err.Error(), "fdbased") {
+		t.Fatalf("err = %v, want the fd failure after the probe", err)
+	}
+	if !health.down() {
+		t.Fatal("a 503 at start did not count as the relay being down")
+	}
+}
+
+// Start's own probe refused: its error says it, the host hears nothing.
+func TestCredRejected_NotForStartsProbe(t *testing.T) {
+	freshHealth(t)
+	scriptedRelay(t, "", reply("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"))
+	host := &fakeProtector{creds: make(chan []byte, 1)}
+	t.Cleanup(func() { protector = nil })
+	ep := relayEP.Load()
+	if err := Start(9999, ep.addr, ep.sni, ep.path, "", testCred, "", "", "", "", host, nil); !errors.Is(err, ErrCredRejected) {
+		t.Fatalf("err=%v", err)
+	}
+	if _, err := dialRelay(context.Background(), testCred, net.IPv4(1, 1, 1, 1), 443); !errors.Is(err, ErrCredRejected) {
+		t.Fatalf("dial: err=%v", err)
+	}
+	select {
+	case <-host.creds:
+		t.Fatal("CredRejected without a running tunnel")
+	case <-time.After(200 * time.Millisecond):
 	}
 }
