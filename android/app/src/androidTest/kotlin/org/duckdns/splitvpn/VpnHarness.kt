@@ -98,13 +98,15 @@ class VpnHarness {
      * single one; on a running tunnel it is a new list, the start itself is skipped.
      * [quotaMb]: the daily limit, as if from Remote Config; it stays until the next one.
      * [quotaReset]: today's count starts from zero.
+     * [dns]: the resolver to use instead of the emulator's own.
      * [fromUi] false: a start as boot's or the resume on create, without the services
      * (the service takes the last run's); [services] are ignored then.
      */
-    fun start(vararg services: String, forgetCred: Boolean = false, rcList: String? = null, quotaMb: Long? = null, quotaReset: Boolean = false, direct: Boolean? = null, fromUi: Boolean = true) {
+    fun start(vararg services: String, forgetCred: Boolean = false, rcList: String? = null, quotaMb: Long? = null, quotaReset: Boolean = false, direct: Boolean? = null, dns: String? = null, fromUi: Boolean = true) {
         val i = Intent(ctx, TunnelVpnService::class.java).setAction(TunnelVpnService.ACTION_START)
         if (fromUi) i.putStringArrayListExtra(TunnelVpnService.EXTRA_SERVICES, arrayListOf(*services))
         direct?.let { i.putExtra(TunnelVpnService.EXTRA_DIRECT, it) }
+        dns?.let { i.putExtra(TunnelVpnService.EXTRA_DNS, it) }
         quotaMb?.let { i.putExtra(TunnelVpnService.EXTRA_QUOTA_MB, it) }
         if (quotaReset) i.putExtra(TunnelVpnService.EXTRA_QUOTA_RESET, true)
         if (endpoint != null) {

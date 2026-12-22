@@ -21,3 +21,12 @@ services:
     volumes:
       - ./nginx.conf:/etc/nginx/nginx.conf:ro
       - ./certs:/certs:ro
+  dns:
+    image: python:3-alpine
+    container_name: vpn-test-dns
+    command: python3 /dns.py
+    ports:
+      - "127.0.0.1:53:53/udp"
+      - "127.0.0.1:53:53/tcp"
+    volumes:
+      - ./dns.py:/dns.py:ro
