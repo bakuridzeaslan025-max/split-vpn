@@ -292,9 +292,16 @@ func directQuery(q []byte) ([]byte, error) {
 			}
 			return resp, nil
 		}
+		// The network drops DNS over TCP: the next server would most likely
+		// truncate too and cost another timeout.
+		if errors.Is(err, errTruncated) && errKind(err) == "timeout" {
+			break
+		}
 	}
 	return nil, err
 }
+
+var errTruncated = errors.New("truncated")
 
 // directQueryTo asks one server over UDP, and over TCP when the answer did
 // not fit; directDNSTimeout covers both.
@@ -304,10 +311,10 @@ func directQueryTo(addr string, q []byte) ([]byte, error) {
 	resp, err := directExchange(ctx, "udp", addr, q)
 	if err == nil && resp[2]&0x02 != 0 {
 		if resp, err = directExchange(ctx, "tcp", addr, q); err != nil {
-			return nil, fmt.Errorf("truncated, tcp: %w", err)
+			return nil, fmt.Errorf("%w, tcp: %w", errTruncated, err)
 		}
 		if resp[2]&0x02 != 0 {
-			return nil, errors.New("truncated over tcp")
+			return nil, fmt.Errorf("%w over tcp", errTruncated)
 		}
 	}
 	if err != nil {

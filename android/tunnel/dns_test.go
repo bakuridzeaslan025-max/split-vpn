@@ -306,7 +306,11 @@ func tcpResolver(t *testing.T, addr string, reply func(id uint16) []byte) *atomi
 					io.Copy(io.Discard, c)
 					return
 				}
-				c.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(resp))), resp...))
+				resp = append(binary.BigEndian.AppendUint16(nil, uint16(len(resp))), resp...)
+				// In two segments, as a big answer arrives.
+				c.Write(resp[:len(resp)/2])
+				time.Sleep(20 * time.Millisecond)
+				c.Write(resp[len(resp)/2:])
 			}()
 		}
 	}()
@@ -319,8 +323,19 @@ func TestResolveDNS_TruncatedRetriesOverTCP(t *testing.T) {
 	var truncate atomic.Bool
 	truncate.Store(true)
 	udp := fakeResolver(t, "127.0.0.1", &truncate)
+	var big dnsmessage.Message
+	if err := big.Unpack(mustAnswer(t, 0, "big.test.", 300, [4]byte{6, 6, 6, 6})); err != nil {
+		t.Fatal(err)
+	}
+	for len(big.Answers) < 100 {
+		big.Answers = append(big.Answers, big.Answers[0])
+	}
+	answer, err := big.Pack()
+	if err != nil || len(answer) < 1500 {
+		t.Fatalf("%d bytes, %v", len(answer), err)
+	}
 	tcp := tcpResolver(t, "127.0.0.1", func(id uint16) []byte {
-		return mustAnswer(t, id, "big.test.", 300, [4]byte{6, 6, 6, 6})
+		return append(binary.BigEndian.AppendUint16(nil, id), answer[2:]...)
 	})
 	dohCalls := splitDNS(t, "127.0.0.1")
 	for id := uint16(1); id <= 2; id++ { // the second one from the cache
@@ -328,8 +343,11 @@ func TestResolveDNS_TruncatedRetriesOverTCP(t *testing.T) {
 		if err := m.Unpack(resolveDNS(mustQuery(t, id, "big.test.", dnsmessage.TypeA))); err != nil {
 			t.Fatal(err)
 		}
-		if a, ok := m.Answers[0].Body.(*dnsmessage.AResource); m.ID != id || m.Truncated || !ok || a.A != [4]byte{6, 6, 6, 6} {
+		if len(m.Answers) != 100 || m.ID != id || m.Truncated {
 			t.Fatalf("response %+v", m)
+		}
+		if a, ok := m.Answers[99].Body.(*dnsmessage.AResource); !ok || a.A != [4]byte{6, 6, 6, 6} {
+			t.Fatalf("last answer %+v", m.Answers[99])
 		}
 	}
 	if udp.Load() != 1 || tcp.Load() != 1 || dohCalls.Load() != 0 {
@@ -339,7 +357,6 @@ func TestResolveDNS_TruncatedRetriesOverTCP(t *testing.T) {
 
 func TestResolveDNS_TruncatedAndTCPFailsFallsBackToDoH(t *testing.T) {
 	for name, reply := range map[string]func(id uint16) []byte{
-		"silent":  func(uint16) []byte { return nil },
 		"empty":   func(uint16) []byte { return []byte{} },
 		"too big": func(uint16) []byte { return make([]byte, dnsMaxMsg+1) },
 		"refused": func(id uint16) []byte {
@@ -357,15 +374,56 @@ func TestResolveDNS_TruncatedAndTCPFailsFallsBackToDoH(t *testing.T) {
 			fakeResolver(t, "127.0.0.1", &truncate)
 			tcp := tcpResolver(t, "127.0.0.1", reply)
 			dohCalls := splitDNS(t, "127.0.0.1")
-			t0 := time.Now()
 			resp := resolveDNS(mustQuery(t, 1, "big.test.", dnsmessage.TypeA))
 			if tcp.Load() != 1 || dohCalls.Load() != 1 || rcode(resp) != dnsmessage.RCodeSuccess {
 				t.Fatalf("tcp %d, doh %d, rcode %v", tcp.Load(), dohCalls.Load(), rcode(resp))
 			}
-			if d := time.Since(t0); d > directDNSTimeout+time.Second {
-				t.Fatalf("took %s", d)
-			}
 		})
+	}
+}
+
+// A network that drops DNS over TCP costs one timeout, UDP included, not
+// one per transport or per server.
+func TestResolveDNS_TruncatedAndTCPSilentCostsOneTimeout(t *testing.T) {
+	pc, err := net.ListenPacket("udp", "127.0.0.2:53")
+	if err != nil {
+		t.Skip("cannot bind: ", err)
+	}
+	defer pc.Close()
+	go func() {
+		buf := make([]byte, 4096)
+		_, from, err := pc.ReadFrom(buf)
+		if err != nil {
+			return
+		}
+		time.Sleep(directDNSTimeout * 3 / 4)
+		resp := mustAnswer(t, binary.BigEndian.Uint16(buf[:2]), "big.test.", 300, [4]byte{5, 5, 5, 5})
+		resp[2] |= 0x02
+		pc.WriteTo(resp, from)
+	}()
+	tcp := tcpResolver(t, "127.0.0.2", func(uint16) []byte { return nil })
+	next := fakeResolver(t, "127.0.0.1", nil)
+	dohCalls := splitDNS(t, "127.0.0.2\n127.0.0.1")
+	t0 := time.Now()
+	resolveDNS(mustQuery(t, 1, "big.test.", dnsmessage.TypeA))
+	if tcp.Load() != 1 || next.Load() != 0 || dohCalls.Load() != 1 {
+		t.Fatalf("tcp %d, next server %d, doh %d", tcp.Load(), next.Load(), dohCalls.Load())
+	}
+	if d := time.Since(t0); d > directDNSTimeout*3/2 {
+		t.Fatalf("took %s", d)
+	}
+}
+
+// A TCP refusal is instant, so the next server still gets its chance.
+func TestResolveDNS_TruncatedAndTCPRefusedTriesNext(t *testing.T) {
+	var truncate atomic.Bool
+	truncate.Store(true)
+	first := fakeResolver(t, "127.0.0.2", &truncate)
+	next := fakeResolver(t, "127.0.0.1", nil)
+	dohCalls := splitDNS(t, "127.0.0.2\n127.0.0.1")
+	resolveDNS(mustQuery(t, 1, "big.test.", dnsmessage.TypeA))
+	if first.Load() != 1 || next.Load() != 1 || dohCalls.Load() != 0 {
+		t.Fatalf("first %d, next %d, doh %d", first.Load(), next.Load(), dohCalls.Load())
 	}
 }
 
