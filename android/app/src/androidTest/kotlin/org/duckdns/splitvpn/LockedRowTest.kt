@@ -1,6 +1,7 @@
 package org.duckdns.splitvpn
 
-import android.os.SystemClock
+import android.content.Context
+import android.view.View
 import android.view.accessibility.AccessibilityEvent
 import android.widget.LinearLayout
 import androidx.test.core.app.ActivityScenario
@@ -9,6 +10,7 @@ import androidx.test.uiautomator.By
 import androidx.test.uiautomator.Until
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Before
 import org.junit.Test
@@ -16,8 +18,8 @@ import org.junit.runner.RunWith
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * Tapping a service row while the tunnel is up: one hint, not a queue of
- * toasts that keeps popping up long after the taps.
+ * The service list while the tunnel is up: a permanent hint says it is
+ * locked, and taps neither change it nor pop up toasts.
  */
 @RunWith(AndroidJUnit4::class)
 class LockedRowTest {
@@ -40,29 +42,51 @@ class LockedRowTest {
     }
 
     @Test
-    fun rapidTapsShowOneToast() {
+    fun tapsOnLockedRowsChangeNothing() {
         vpn.start("telegram")
         vpn.awaitState(VpnState.CONNECTED)
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
-            assertNotNull("no Telegram row", vpn.device.wait(Until.findObject(By.text("Telegram")), 10_000))
-            // A toast announces itself when it is actually shown, so queued
-            // ones arrive one by one over the following seconds.
-            val t0 = SystemClock.uptimeMillis()
+            assertNotNull("no locked hint", vpn.device.wait(Until.findObject(By.text(LOCKED_HINT)), 10_000))
             val toasts = CopyOnWriteArrayList<String>()
             vpn.instr.uiAutomation.setOnAccessibilityEventListener { e ->
-                if (e.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED &&
-                    e.text.any { it.contains("выключите VPN") }
-                ) toasts.add("${e.eventTime - t0}ms ${e.packageName}")
+                if (e.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED && e.packageName == vpn.ctx.packageName) {
+                    toasts.add(e.text.toString())
+                }
             }
-            // Injected taps cost ~0.5 s each, longer than a user's burst.
+            val before = choices()
             scenario.onActivity { a ->
+                assertEquals("lock icon", View.VISIBLE, a.findViewById<View>(R.id.hintLock).visibility)
                 val list = a.findViewById<LinearLayout>(R.id.serviceList)
-                val row = list.getChildAt(Services.ALL.indexOfFirst { it.id == "telegram" })
-                repeat(5) { row.performClick() }
+                assertEquals("rows", Services.ALL.size, list.childCount)
+                for (i in 0 until list.childCount) list.getChildAt(i).performClick()
             }
-            // Three short toasts back to back would take more than this.
-            Thread.sleep(8_000)
-            assertEquals("toasts $toasts", 1, toasts.size)
+            Thread.sleep(2_000)
+            assertEquals("choices after taps", before, choices())
+            assertEquals("toasts", emptyList<String>(), toasts.toList())
+
+            // The same tap works once the VPN is off.
+            vpn.stop()
+            vpn.awaitStopped()
+            assertNotNull("list still locked", vpn.device.wait(Until.findObject(By.text(OPEN_HINT)), 10_000))
+            scenario.onActivity { tapTelegram(it) }
+            val toggled = choices()
+            scenario.onActivity { tapTelegram(it) }
+            assertNotEquals("tap on an unlocked row", before, toggled)
         }
+    }
+
+    private fun tapTelegram(a: MainActivity) {
+        a.findViewById<LinearLayout>(R.id.serviceList)
+            .getChildAt(Services.ALL.indexOfFirst { it.id == "telegram" }).performClick()
+    }
+
+    private fun choices(): Map<String, Any?> {
+        val all = vpn.ctx.getSharedPreferences(Services.PREFS, Context.MODE_PRIVATE).all
+        return Services.ALL.associate { it.id to all[Services.prefKey(it.id)] }
+    }
+
+    private companion object {
+        const val LOCKED_HINT = "Чтобы изменить список, выключите VPN"
+        const val OPEN_HINT = "Что пойдёт через VPN"
     }
 }
