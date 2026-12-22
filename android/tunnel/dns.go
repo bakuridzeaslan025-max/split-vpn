@@ -275,9 +275,8 @@ func observeRoutes(resp []byte) {
 // directQuery asks the underlying network's own resolver, past the TUN.
 // Sites that are not ours are dialed directly, so they need the answer the
 // user's network would get (nearby CDN node, local-only names), not the one
-// the relay's country gets. Truncated answers count as failures: DoH has
-// no size limit. The servers are those of the network protect()ed sockets
-// leave by, the system's default one.
+// the relay's country gets. The servers are those of the network
+// protect()ed sockets leave by, the system's default one.
 func directQuery(q []byte) ([]byte, error) {
 	p := protector
 	if p == nil {
@@ -297,35 +296,67 @@ func directQuery(q []byte) ([]byte, error) {
 	return nil, err
 }
 
+// directQueryTo asks one server over UDP, and over TCP when the answer did
+// not fit; directDNSTimeout covers both.
 func directQueryTo(addr string, q []byte) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), directDNSTimeout)
 	defer cancel()
-	c, err := dialDirect(ctx, "udp", addr)
+	resp, err := directExchange(ctx, "udp", addr, q)
+	if err == nil && resp[2]&0x02 != 0 {
+		if resp, err = directExchange(ctx, "tcp", addr, q); err != nil {
+			return nil, fmt.Errorf("truncated, tcp: %w", err)
+		}
+		if resp[2]&0x02 != 0 {
+			return nil, errors.New("truncated over tcp")
+		}
+	}
 	if err != nil {
 		return nil, err
-	}
-	defer c.Close()
-	c.SetDeadline(time.Now().Add(directDNSTimeout))
-	if _, err := c.Write(q); err != nil {
-		return nil, err
-	}
-	buf := make([]byte, 4096)
-	n, err := c.Read(buf)
-	if err != nil {
-		return nil, err
-	}
-	if n < 12 || !bytes.Equal(buf[:2], q[:2]) || buf[2]&0x80 == 0 {
-		return nil, errors.New("bad response")
-	}
-	if buf[2]&0x02 != 0 {
-		return nil, errors.New("truncated")
 	}
 	// As bionic's res_send: these say nothing about the name, so the next
 	// server is asked. A carrier's resolver refuses queries from outside
 	// its network.
-	switch rc := dnsmessage.RCode(buf[3] & 0x0f); rc {
+	switch rc := dnsmessage.RCode(resp[3] & 0x0f); rc {
 	case dnsmessage.RCodeServerFailure, dnsmessage.RCodeNotImplemented, dnsmessage.RCodeRefused:
 		return nil, fmt.Errorf("answer %v", rc)
+	}
+	return resp, nil
+}
+
+func directExchange(ctx context.Context, network, addr string, q []byte) ([]byte, error) {
+	c, err := dialDirect(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	deadline, _ := ctx.Deadline()
+	c.SetDeadline(deadline)
+	buf := make([]byte, dnsMaxMsg)
+	var n int
+	if network == "tcp" {
+		msg := binary.BigEndian.AppendUint16(make([]byte, 0, 2+len(q)), uint16(len(q)))
+		if _, err := c.Write(append(msg, q...)); err != nil {
+			return nil, err
+		}
+		if _, err := io.ReadFull(c, buf[:2]); err != nil {
+			return nil, err
+		}
+		if n = int(binary.BigEndian.Uint16(buf)); n > dnsMaxMsg {
+			return nil, errors.New("answer too big")
+		}
+		if _, err := io.ReadFull(c, buf[:n]); err != nil {
+			return nil, err
+		}
+	} else {
+		if _, err := c.Write(q); err != nil {
+			return nil, err
+		}
+		if n, err = c.Read(buf); err != nil {
+			return nil, err
+		}
+	}
+	if n < 12 || !bytes.Equal(buf[:2], q[:2]) || buf[2]&0x80 == 0 {
+		return nil, errors.New("bad response")
 	}
 	return buf[:n], nil
 }

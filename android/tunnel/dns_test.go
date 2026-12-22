@@ -271,7 +271,101 @@ func TestResolveDNS_SplitsByName(t *testing.T) {
 	truncate.Store(true)
 	resolveDNS(mustQuery(t, 3, "big.test.", dnsmessage.TypeA))
 	if direct.Load() != 2 || dohCalls.Load() != 2 {
-		t.Fatalf("truncated answer must fall back to doh: direct %d, doh %d", direct.Load(), dohCalls.Load())
+		t.Fatalf("truncated answer, no tcp: must fall back to doh: direct %d, doh %d", direct.Load(), dohCalls.Load())
+	}
+}
+
+// tcpResolver takes queries on addr:53 over TCP and answers with what reply
+// returns; nil leaves the query hanging.
+func tcpResolver(t *testing.T, addr string, reply func(id uint16) []byte) *atomic.Int32 {
+	ln, err := net.Listen("tcp", net.JoinHostPort(addr, "53"))
+	if err != nil {
+		t.Skip("cannot bind: ", err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	var calls atomic.Int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				var size [2]byte
+				if _, err := io.ReadFull(c, size[:]); err != nil {
+					return
+				}
+				q := make([]byte, binary.BigEndian.Uint16(size[:]))
+				if _, err := io.ReadFull(c, q); err != nil {
+					return
+				}
+				calls.Add(1)
+				resp := reply(binary.BigEndian.Uint16(q))
+				if resp == nil {
+					io.Copy(io.Discard, c)
+					return
+				}
+				c.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(resp))), resp...))
+			}()
+		}
+	}()
+	return &calls
+}
+
+// An answer too big for UDP is asked again over TCP from the same server:
+// a foreign name must not reach the relay's DoH because of its size.
+func TestResolveDNS_TruncatedRetriesOverTCP(t *testing.T) {
+	var truncate atomic.Bool
+	truncate.Store(true)
+	udp := fakeResolver(t, "127.0.0.1", &truncate)
+	tcp := tcpResolver(t, "127.0.0.1", func(id uint16) []byte {
+		return mustAnswer(t, id, "big.test.", 300, [4]byte{6, 6, 6, 6})
+	})
+	dohCalls := splitDNS(t, "127.0.0.1")
+	for id := uint16(1); id <= 2; id++ { // the second one from the cache
+		var m dnsmessage.Message
+		if err := m.Unpack(resolveDNS(mustQuery(t, id, "big.test.", dnsmessage.TypeA))); err != nil {
+			t.Fatal(err)
+		}
+		if a, ok := m.Answers[0].Body.(*dnsmessage.AResource); m.ID != id || m.Truncated || !ok || a.A != [4]byte{6, 6, 6, 6} {
+			t.Fatalf("response %+v", m)
+		}
+	}
+	if udp.Load() != 1 || tcp.Load() != 1 || dohCalls.Load() != 0 {
+		t.Fatalf("udp %d, tcp %d, doh %d", udp.Load(), tcp.Load(), dohCalls.Load())
+	}
+}
+
+func TestResolveDNS_TruncatedAndTCPFailsFallsBackToDoH(t *testing.T) {
+	for name, reply := range map[string]func(id uint16) []byte{
+		"silent":  func(uint16) []byte { return nil },
+		"empty":   func(uint16) []byte { return []byte{} },
+		"too big": func(uint16) []byte { return make([]byte, dnsMaxMsg+1) },
+		"refused": func(id uint16) []byte {
+			return append(binary.BigEndian.AppendUint16(nil, id), 0x81, byte(dnsmessage.RCodeRefused), 0, 0, 0, 0, 0, 0, 0, 0)
+		},
+		"truncated": func(id uint16) []byte {
+			resp := mustAnswer(t, id, "big.test.", 300, [4]byte{6, 6, 6, 6})
+			resp[2] |= 0x02
+			return resp
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var truncate atomic.Bool
+			truncate.Store(true)
+			fakeResolver(t, "127.0.0.1", &truncate)
+			tcp := tcpResolver(t, "127.0.0.1", reply)
+			dohCalls := splitDNS(t, "127.0.0.1")
+			t0 := time.Now()
+			resp := resolveDNS(mustQuery(t, 1, "big.test.", dnsmessage.TypeA))
+			if tcp.Load() != 1 || dohCalls.Load() != 1 || rcode(resp) != dnsmessage.RCodeSuccess {
+				t.Fatalf("tcp %d, doh %d, rcode %v", tcp.Load(), dohCalls.Load(), rcode(resp))
+			}
+			if d := time.Since(t0); d > directDNSTimeout+time.Second {
+				t.Fatalf("took %s", d)
+			}
+		})
 	}
 }
 
