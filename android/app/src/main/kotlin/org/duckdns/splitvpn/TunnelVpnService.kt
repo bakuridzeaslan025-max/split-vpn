@@ -293,6 +293,8 @@ class TunnelVpnService : VpnService() {
         // Debug builds: whitelist_hosts as RC would bring it; the only way
         // the white-list probe runs against the test stand.
         const val EXTRA_WHITELIST_HOSTS = "whitelist_hosts"
+        // Debug builds: the resolver to use instead of the network's own.
+        const val EXTRA_DNS = "dns"
         const val ERR_NEED_CODE = "Нужен код доступа"
         const val ERR_NO_SERVER = "Не удалось обновить доступ: нет связи с сервером. Повторите позже"
         const val ERR_OFFLINE = "Нет сети. Доступ обновится сам, когда сеть появится"
@@ -465,6 +467,7 @@ class TunnelVpnService : VpnService() {
     @Volatile private var testEndpoint: Endpoint? = null
     @Volatile private var testRc = false
     @Volatile private var testWhitelistHosts: Pair<List<String>, List<String>>? = null
+    @Volatile private var testDns: String? = null
     // Never the real defaults under a test list: the emulator must not dial the VDS.
     // A pinned debug build (-PpinEndpoints) talks only to its baked list.
     private val endpoints get() = testEndpoint?.let { listOf(it) }
@@ -636,6 +639,7 @@ class TunnelVpnService : VpnService() {
         testEndpoint = ep?.let { (id, host, ip, port, path) -> Endpoint(host, ip, port.toInt(), path, id) }
         testRc = ep == null && rcList != null
         testWhitelistHosts = intent?.getStringExtra(EXTRA_WHITELIST_HOSTS)?.let(RemoteConfig::parseWhitelistHosts)
+        testDns = intent?.getStringExtra(EXTRA_DNS)
         backend.trustCA(if (testStand) intent?.getStringExtra(EXTRA_CA).orEmpty() else "")
         if (ep != null) AppLog.i("test endpoint ${ep[1]} ${ep[2]}:${ep[3]}")
         if (testStand && intent?.getBooleanExtra(EXTRA_FORGET_CRED, false) == true) {
@@ -735,7 +739,7 @@ class TunnelVpnService : VpnService() {
     private val host = object : tunnel.Host {
         override fun protect(fd: Long) = this@TunnelVpnService.protect(fd.toInt())
         override fun routesStale() { mainHandler.post { rebuildTunnel("routes stale") } }
-        override fun dnsServers() = defaultDns?.second?.joinToString("\n") ?: ""
+        override fun dnsServers() = testDns ?: defaultDns?.second?.joinToString("\n") ?: ""
         override fun relayDown(down: Boolean) {
             relayDown = down
             mainHandler.post {
