@@ -198,6 +198,7 @@ class CrashTest {
         assertTrue(Crash.namesSites("dns WWW.YouTube.COM./TypeA: 91 bytes"))
         assertTrue(Crash.namesSites("sni forum.example.info → 1.2.3.4:443 direct"))
         assertTrue(Crash.namesSites("routes: pbs.twimg.com → 1.2.3.4 outside routes"))
+        assertTrue(Crash.namesSites("relay: busy, 3 conns refused in 10s: forum.example.info 2, 1.2.3.4:443 1"))
     }
 
     @Test
@@ -205,6 +206,7 @@ class CrashTest {
         assertFalse(Crash.namesSites("tls: chrome hello to host ok in 124ms"))
         assertFalse(Crash.namesSites("go panic in handleTCP: boom"))
         assertFalse(Crash.namesSites("udp dns endpoint: closed"))
+        assertFalse(Crash.namesSites("relay: back after 3s, 4 dials failed, 0 app conns refused"))
     }
 
     /**

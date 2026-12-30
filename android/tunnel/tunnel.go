@@ -762,6 +762,11 @@ func handleTCP(r *tcp.ForwarderRequest, id stack.TransportEndpointID, cred []byt
 			}
 		} else {
 			out, err = dialRelay(ctx, cred, dstIP, dstPort)
+			site := name
+			if site == "-" {
+				site = fmt.Sprintf("%s:%d", dstIP, dstPort)
+			}
+			busyLog.note(site, err)
 		}
 		cancel()
 	}

@@ -116,6 +116,7 @@ func newDoHClient(cred []byte) *http.Client {
 	tr := &http.Transport{
 		DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			c, err := dialRelay(ctx, cred, dohIP, dohPort)
+			busyLog.note(dohSNI, err)
 			if err != nil {
 				return nil, err
 			}

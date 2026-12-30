@@ -9,17 +9,14 @@ object CdnRoutes {
     val BY_SERVICE: Map<String, List<Route>> = mapOf(
         "slack" to listOf(
             Route("3.173.161.0", 24),
-            Route("3.174.46.0", 24),
             Route("18.65.39.0", 24),
             Route("108.156.60.0", 24),
         ),
         "twitter" to listOf(
             Route("104.18.36.0", 24),
-            Route("104.18.39.0", 24),
-            Route("151.101.2.0", 24),
+            Route("151.101.194.0", 24),
             Route("151.101.204.0", 24),
             Route("162.159.140.0", 24),
-            Route("172.64.148.0", 24),
             Route("172.64.151.0", 24),
             Route("172.66.0.0", 24),
         ),
