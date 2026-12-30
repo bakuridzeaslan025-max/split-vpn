@@ -975,6 +975,7 @@ func tryDesync(app net.Conn, first []byte, name string, dstIP net.IP, dstPort ui
 					defer racing.Add(-1)
 					defer guard("race leg")
 					c, err := dialRelay(ctx, cred, dstIP, dstPort)
+					busyLog.note(name, err)
 					select {
 					case ch <- relayLeg{c, err}:
 					case <-decided:

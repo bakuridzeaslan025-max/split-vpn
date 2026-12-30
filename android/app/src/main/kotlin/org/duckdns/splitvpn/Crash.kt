@@ -31,7 +31,7 @@ object Crash {
     // text: a TLD list is never complete (.su, .xyz, punycode .рф), and one
     // wide enough to catch them also eats java.io.* and android.net.* out of
     // every stack trace.
-    private val siteLines = listOf("dns ", "sni ", "routes: ")
+    private val siteLines = listOf("dns ", "sni ", "routes: ", "relay: busy")
     // Addresses inside the TUN and on the user's own network say nothing
     // about our server and are half the value of a network-switch report.
     private val goFrame = Regex("""← (\S+)\.([^.(\s]+)\(([^:()\s]+):(\d+)\)""")
